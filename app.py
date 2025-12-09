@@ -1,225 +1,201 @@
 import streamlit as st
-import sqlite3
 import pandas as pd
-import google.generativeai as genai
-import os
-import json
-from datetime import datetime
+from modules import database as db
+from modules import llm
+from modules import styles
+from modules import analytics
 
 # --- Configuration ---
-st.set_page_config(page_title="Smart Teacher's Assistant", layout="wide")
-DB_NAME = "school_data.db"
+st.set_page_config(page_title="Smart Teacher's Assistant", layout="wide", page_icon="🎓")
+styles.apply_custom_css(st)
 
-# --- Database Functions ---
-def get_connection():
-    return sqlite3.connect(DB_NAME)
-
-def get_students():
-    conn = get_connection()
-    df = pd.read_sql("SELECT * FROM students", conn)
-    conn.close()
-    return df
-
-def get_benchmarks():
-    conn = get_connection()
-    df = pd.read_sql("SELECT * FROM benchmarks", conn)
-    conn.close()
-    return df
-
-def add_student(name, grade_level):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO students (name, grade_level) VALUES (?, ?)", (name, grade_level))
-    conn.commit()
-    conn.close()
-
-def log_performance(student_id, benchmark_id, score, max_score, raw_notes):
-    conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO performance_logs (student_id, benchmark_id, score, max_score, raw_notes)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (student_id, benchmark_id, score, max_score, raw_notes))
-    conn.commit()
-    conn.close()
-
-# --- LLM Functions ---
-def configure_genai():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        api_key = st.sidebar.text_input("Enter Google Gemini API Key", type="password")
-    
-    if api_key:
-        genai.configure(api_key=api_key)
-        return True
-    return False
-
-def parse_dictation(text, students_df, benchmarks_df):
-    model = genai.GenerativeModel('gemini-pro')
-    
-    student_names = students_df['name'].tolist()
-    benchmarks_summary = benchmarks_df.to_dict(orient='records')
-    
-    prompt = f"""
-    You are a data extraction assistant for a teacher.
-    Extract the following information from the text:
-    - student_name: Must be one of {student_names}. If not found, return null.
-    - score: The score obtained.
-    - max_score: The maximum possible score.
-    - relevant_benchmark_id: The ID of the benchmark that best matches the context.
-    
-    Benchmarks:
-    {json.dumps(benchmarks_summary)}
-    
-    Text: "{text}"
-    
-    Return ONLY a JSON object with keys: student_name, score, max_score, relevant_benchmark_id.
-    """
-    
-    try:
-        response = model.generate_content(prompt)
-        # Clean up json string if needed (sometimes LLMs add markdown)
-        json_str = response.text.replace('```json', '').replace('```', '').strip()
-        return json.loads(json_str)
-    except Exception as e:
-        st.error(f"LLM Error: {e}")
-        return None
-
-# --- UI Layout ---
-st.title("🎓 Smart Teacher's Assistant")
-
-# Sidebar for Setup
+# --- Sidebar & Navigation ---
 with st.sidebar:
-    st.header("Setup")
-    if not configure_genai():
-        st.warning("Please provide an API Key to use AI features.")
+    st.title("🎓 Smart Teacher")
     
-    st.subheader("Add Student")
-    new_student_name = st.text_input("Name")
-    new_student_grade = st.selectbox("Grade", ["6th Grade", "7th Grade", "8th Grade", "9th Grade"])
+    # API Key Setup
+    if not llm.configure_genai():
+        api_key = st.text_input("Enter Gemini API Key", type="password")
+        if api_key:
+            llm.configure_genai(api_key)
+            st.success("API Key set!")
+        else:
+            st.warning("API Key required for AI features.")
+    
+    st.markdown("---")
+    page = st.radio("Navigation", ["Dashboard", "Magic Input", "Syllabus Viewer", "Student Profiles"])
+    
+    st.markdown("---")
+    st.subheader("Quick Add Student")
+    new_name = st.text_input("Name")
+    new_grade = st.selectbox("Grade", ["6th Grade", "7th Grade", "8th Grade", "9th Grade"])
     if st.button("Add Student"):
-        if new_student_name:
-            add_student(new_student_name, new_student_grade)
-            st.success(f"Added {new_student_name}")
+        if new_name:
+            db.add_student(new_name, new_grade)
+            st.success(f"Added {new_name}")
             st.rerun()
 
-# Main Area
-tab1, tab2 = st.tabs(["📝 Teacher Dictation", "📊 Dashboard"])
-
-with tab1:
-    st.subheader("Magic Input")
-    dictation_text = st.text_area("Enter your observation (e.g., 'Igor got a 2/10 on the test about ordering food')")
+# --- Page: Dashboard ---
+if page == "Dashboard":
+    st.title("📊 Class Overview")
     
-    if st.button("Process Dictation"):
+    logs = db.get_performance_logs()
+    metrics = analytics.calculate_class_metrics(logs)
+    
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Total Students", metrics['total_students'])
+    col2.metric("Class Average", f"{metrics['avg_score']}%")
+    col3.metric("Students At Risk", metrics['at_risk_count'], delta_color="inverse")
+    
+    st.markdown("---")
+    
+    col_chart, col_recent = st.columns([2, 1])
+    
+    with col_chart:
+        st.subheader("Performance by Theme")
+        chart = analytics.get_theme_performance_chart(logs)
+        if chart:
+            st.altair_chart(chart, use_container_width=True)
+        else:
+            st.info("No data to display.")
+            
+    with col_recent:
+        st.subheader("Recent Activity")
+        if not logs.empty:
+            recent_logs = logs.head(5)[['name', 'theme', 'score', 'max_score']]
+            st.dataframe(recent_logs, hide_index=True)
+        else:
+            st.info("No recent activity.")
+
+# --- Page: Magic Input ---
+elif page == "Magic Input":
+    st.title("📝 Teacher Dictation")
+    st.markdown("Dictate or type your observations. The AI will extract the data automatically.")
+    
+    dictation_text = st.text_area("Observation", height=150, placeholder="Example: Igor got a 8/10 on the test about ordering food.")
+    
+    if st.button("Process Observation"):
         if not dictation_text:
             st.warning("Please enter some text.")
         else:
-            students = get_students()
-            benchmarks = get_benchmarks()
+            students = db.get_students()
+            benchmarks = db.get_benchmarks()
             
             if students.empty:
-                st.error("No students found. Please add students in the sidebar.")
+                st.error("No students found.")
             elif benchmarks.empty:
-                st.error("No benchmarks found. Please ingest syllabus first.")
+                st.error("No benchmarks found.")
             else:
-                with st.spinner("Analyzing..."):
-                    result = parse_dictation(dictation_text, students, benchmarks)
+                with st.spinner("Analyzing with Gemini AI..."):
+                    result = llm.parse_dictation(dictation_text, students['name'].tolist(), benchmarks.to_dict(orient='records'))
                 
                 if result:
-                    st.write("### Extracted Data")
-                    st.json(result)
+                    st.success("Data Extracted Successfully!")
                     
-                    # Verify student exists
-                    student_row = students[students['name'] == result.get('student_name')]
-                    if not student_row.empty:
-                        student_id = int(student_row.iloc[0]['id'])
-                        benchmark_id = result.get('relevant_benchmark_id')
+                    with st.expander("Review Extracted Data", expanded=True):
+                        col1, col2 = st.columns(2)
+                        col1.json(result)
                         
-                        if st.button("Confirm & Save"):
-                            log_performance(
-                                student_id, 
-                                benchmark_id, 
-                                result.get('score'), 
-                                result.get('max_score'), 
-                                dictation_text
-                            )
-                            st.success("Saved to database!")
-                    else:
-                        st.error(f"Student '{result.get('student_name')}' not found in database.")
+                        # Find IDs
+                        student_row = students[students['name'] == result.get('student_name')]
+                        
+                        if not student_row.empty:
+                            student_id = int(student_row.iloc[0]['id'])
+                            benchmark_id = result.get('relevant_benchmark_id')
+                            
+                            if col2.button("Confirm & Save to Database"):
+                                db.log_performance(
+                                    student_id, 
+                                    benchmark_id, 
+                                    result.get('score'), 
+                                    result.get('max_score'), 
+                                    dictation_text
+                                )
+                                st.toast("Saved to database!", icon="✅")
+                        else:
+                            st.error(f"Student '{result.get('student_name')}' not found.")
 
-with tab2:
-    st.subheader("Student Performance")
+# --- Page: Syllabus Viewer ---
+elif page == "Syllabus Viewer":
+    st.title("📚 Syllabus & Benchmarks")
     
-    conn = get_connection()
-    query = '''
-        SELECT 
-            s.id as student_id,
-            s.name,
-            b.theme,
-            b.grammar_structure,
-            b.assessment_standard,
-            p.score,
-            p.max_score,
-            p.date
-        FROM performance_logs p
-        JOIN students s ON p.student_id = s.id
-        JOIN benchmarks b ON p.benchmark_id = b.id
-    '''
-    logs_df = pd.read_sql(query, conn)
-    conn.close()
-    
-    if logs_df.empty:
-        st.info("No performance data yet.")
+    benchmarks = db.get_benchmarks()
+    if benchmarks.empty:
+        st.info("No benchmarks found. Please run the ingestor script.")
     else:
-        # Calculate percentages
-        logs_df['percentage'] = (logs_df['score'] / logs_df['max_score']) * 100
+        # Filters
+        grades = ["All"] + list(benchmarks['grade_level'].unique())
+        selected_grade = st.selectbox("Filter by Grade", grades)
         
-        # Display Master View
-        st.dataframe(logs_df)
+        if selected_grade != "All":
+            benchmarks = benchmarks[benchmarks['grade_level'] == selected_grade]
         
-        st.markdown("---")
-        st.subheader("Remedial Content Generator")
+        st.dataframe(benchmarks, use_container_width=True)
+
+# --- Page: Student Profiles ---
+elif page == "Student Profiles":
+    st.title("🧑‍🎓 Student Profiles")
+    
+    students = db.get_students()
+    if students.empty:
+        st.info("No students found.")
+    else:
+        selected_student_name = st.selectbox("Select Student", students['name'])
+        student_data = students[students['name'] == selected_student_name].iloc[0]
+        student_id = int(student_data['id'])
         
-        # Select Student
-        student_names = logs_df['name'].unique()
-        selected_student = st.selectbox("Select Student for Remedial Pack", student_names)
+        # Profile Header
+        st.header(f"{student_data['name']}")
+        st.caption(f"Grade: {student_data['grade_level']}")
         
-        if selected_student:
-            student_data = logs_df[logs_df['name'] == selected_student]
-            
-            # Find weak areas (e.g., score < 60%)
-            weak_areas = student_data[student_data['percentage'] < 60]
-            
-            if weak_areas.empty:
-                st.success(f"{selected_student} is doing great! No remedial content needed based on current logs.")
+        # Tabs for different views
+        tab_overview, tab_remedial, tab_report = st.tabs(["Overview", "Remedial Generator", "Report Card"])
+        
+        logs = db.get_performance_logs(student_id)
+        
+        with tab_overview:
+            if logs.empty:
+                st.info("No performance data for this student.")
             else:
-                st.write(f"Found {len(weak_areas)} areas for improvement:")
-                st.dataframe(weak_areas[['theme', 'grammar_structure', 'assessment_standard', 'score', 'max_score']])
+                # Progress Chart
+                chart = analytics.get_student_progress_chart(logs)
+                st.altair_chart(chart, use_container_width=True)
                 
-                if st.button("Generate Remedial Pack"):
-                    # Prepare prompt context
-                    issues = []
-                    for _, row in weak_areas.iterrows():
-                        issues.append(f"- Grammar: {row['grammar_structure']}, Standard: {row['assessment_standard']}")
-                    
-                    issues_text = "\n".join(issues)
-                    grade_level = "7th Grade" # Ideally fetch from student profile
-                    
-                    prompt = f"""
-                    Create a remedial worksheet for a {grade_level} student.
-                    They failed to meet the following standards:
-                    {issues_text}
-                    
-                    Create a 1-page worksheet with 5 exercises that target these specific weaknesses.
-                    Output in Markdown format.
-                    """
-                    
-                    with st.spinner("Generating worksheet..."):
-                        model = genai.GenerativeModel('gemini-pro')
-                        try:
-                            response = model.generate_content(prompt)
-                            st.markdown("### Remedial Worksheet")
-                            st.markdown(response.text)
-                            st.download_button("Download Worksheet", response.text, file_name=f"{selected_student}_remedial.md")
-                        except Exception as e:
-                            st.error(f"Generation Error: {e}")
+                # History Table
+                st.subheader("History")
+                st.dataframe(logs[['date', 'theme', 'grammar_structure', 'score', 'max_score', 'percentage']], use_container_width=True)
+        
+        with tab_remedial:
+            st.subheader("Generate Remedial Content")
+            if logs.empty:
+                st.info("Need performance data to generate content.")
+            else:
+                weaknesses = logs[logs['percentage'] < 60]
+                if weaknesses.empty:
+                    st.success("No weak areas detected based on current thresholds.")
+                else:
+                    st.write(f"Found {len(weaknesses)} weak areas.")
+                    if st.button("Generate Worksheet"):
+                        with st.spinner("Generating worksheet..."):
+                            weak_list = []
+                            for _, row in weaknesses.iterrows():
+                                weak_list.append({'grammar': row['grammar_structure'], 'standard': row['assessment_standard']})
+                            
+                            content = llm.generate_remedial_content(student_data['name'], student_data['grade_level'], weak_list)
+                            st.markdown(content)
+                            st.download_button("Download Worksheet", content, file_name=f"{student_data['name']}_worksheet.md")
+
+        with tab_report:
+            st.subheader("Generate Report Card Comment")
+            if st.button("Generate Comment"):
+                if logs.empty:
+                    st.warning("No data available to generate a report.")
+                else:
+                    with st.spinner("Writing report..."):
+                        # Summarize performance for the prompt
+                        avg = logs['percentage'].mean()
+                        themes = logs['theme'].unique()
+                        summary = f"Average Score: {avg:.1f}%. Covered themes: {', '.join(themes)}."
+                        
+                        comment = llm.generate_report_card(student_data['name'], student_data['grade_level'], summary)
+                        st.text_area("Report Card Comment", comment, height=200)
